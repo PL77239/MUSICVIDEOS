@@ -28,7 +28,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
-from janko_logo import render_janko_logo
+from janko_logo import render_janko_tag
 
 # --------------------------------------------------------------------------
 # Configuration
@@ -41,9 +41,9 @@ LOOP_SECONDS = 10.0          # one full 360-degree rotation per loop
 EARTH_RADIUS = 190           # sphere radius, in pixels
 AXIAL_TILT_DEG = 20.0        # both the globe's spin axis and the ring plane
 
-RING_RADIUS = 340
-N_LOGOS = 18
-LOGO_WIDTH = 58
+RING_RADIUS = 300
+N_LOGOS = 42                 # dense enough that the tags overlap into a
+LOGO_WIDTH = 78              # continuous wrapped band, like a label around a jar
 RING_SPIN_DIRECTION = -1     # ring revolves opposite to the globe's spin
 EARTH_SPIN_DIRECTION = 1
 
@@ -61,13 +61,44 @@ CX, CY = WIDTH // 2, HEIGHT // 2
 # only the texture longitude offset changes frame to frame.
 # --------------------------------------------------------------------------
 
-def load_earth_textures():
-    day = np.asarray(Image.open(TEX_DIR / "earth_day_2048.jpg").convert("RGB"), dtype=np.float32) / 255.0
+def load_earth_textures(light_speck_seed=11):
+    """Builds a single 'city lights' texture: the real NASA night-lights map
+    with the faint background noise crushed to true black (so only real
+    light clusters read as bright), plus procedurally scattered extra
+    speckles of light across landmasses -- like the countless small towns
+    you see dotting the ground from an airplane window, beyond just the
+    handful of major cities the base texture emphasizes."""
     night = np.asarray(Image.open(TEX_DIR / "earth_night_2048.jpg").convert("RGB"), dtype=np.float32) / 255.0
     clouds_a = np.asarray(Image.open(TEX_DIR / "earth_clouds_1024.png").convert("RGBA").split()[-1],
                            dtype=np.float32) / 255.0
     specular = np.asarray(Image.open(TEX_DIR / "earth_specular_2048.jpg").convert("L"), dtype=np.float32) / 255.0
-    return day, night, clouds_a, specular
+
+    black_point = 0.05
+    night = np.clip(night - black_point, 0, None) / (1 - black_point)
+    night = night ** 0.8
+
+    h, w = specular.shape
+    land_mask = np.clip(1.0 - specular, 0, 1) ** 1.5
+
+    rnd = np.random.RandomState(light_speck_seed)
+    n_candidates = int(h * w * 0.03)
+    ys = rnd.randint(0, h, n_candidates)
+    xs = rnd.randint(0, w, n_candidates)
+    keep = rnd.rand(n_candidates) < land_mask[ys, xs] * 0.6
+    ys, xs = ys[keep], xs[keep]
+    intensity = rnd.uniform(0.2, 1.0, size=len(ys)) ** 2.2
+
+    speck = np.zeros((h, w), dtype=np.float32)
+    speck[ys, xs] = intensity
+    speck_img = Image.fromarray((np.clip(speck, 0, 1) * 255).astype(np.uint8), "L")
+    speck_img = speck_img.filter(ImageFilter.GaussianBlur(0.45))
+    speck = np.asarray(speck_img, dtype=np.float32) / 255.0
+
+    warm_light = np.array([1.0, 0.78, 0.42], dtype=np.float32)
+    extra_lights = speck[..., None] * warm_light[None, None, :] * 1.1
+
+    night_lights = np.clip(night * 2.2 + extra_lights, 0, 1)
+    return night_lights, clouds_a
 
 
 def precompute_sphere_geometry(radius, tilt_deg, light_dir):
@@ -94,12 +125,7 @@ def precompute_sphere_geometry(radius, tilt_deg, light_dir):
 
     diffuse = nx * light_dir[0] + ny * light_dir[1] + nz * light_dir[2]
 
-    # Blinn-esque ocean glint: camera looks straight down +z (orthographic),
-    # so the reflection-facing term simplifies to 2*diffuse*nz - light_z,
-    # which -- like `diffuse` -- only depends on the (fixed) view geometry.
-    spec_geom = np.clip(2.0 * diffuse * nz - light_dir[2], 0, 1) ** 90
-
-    return {"mask": mask, "lat": lat, "lon0": lon0, "diffuse": diffuse, "spec_geom": spec_geom}
+    return {"mask": mask, "lat": lat, "lon0": lon0, "diffuse": diffuse}
 
 
 def sample_equirect(tex, lat, lon):
@@ -111,32 +137,28 @@ def sample_equirect(tex, lat, lon):
     return tex[yi, xi]
 
 
-def render_sphere(geo, day, night, clouds_a, specular, rotation):
+def render_sphere(geo, night_lights, clouds_a, rotation):
+    """Renders the globe the way you'd see it from an airplane window at
+    night: almost entirely dark, with clusters of warm lights scattered
+    over the land, a faint cold moonlit haze for a hint of roundness/cloud
+    texture, and clouds shown as dim silhouettes blocking the lights below
+    them rather than sunlit white puffs."""
     mask = geo["mask"]
     lat = geo["lat"]
     lon = geo["lon0"] + rotation
     lit = np.clip(geo["diffuse"], 0, None)
 
-    day_col = sample_equirect(day, lat, lon)
-    night_col = sample_equirect(night, lat, lon)
+    night_col = sample_equirect(night_lights, lat, lon)
     cloud_a = sample_equirect(clouds_a[..., None], lat, lon)[..., 0]
-    spec_mask = sample_equirect(specular[..., None], lat, lon)[..., 0]
 
-    ambient = 0.045
-    shade = np.clip(ambient + lit * 0.95, 0, 1.2)[..., None]
+    moon_tint = np.array([0.55, 0.65, 0.9], dtype=np.float32)
+    ambient_moon = (0.010 + 0.022 * lit)[..., None] * moon_tint
 
-    cloud_shade = np.clip(ambient + lit, 0, 1)[..., None]
-    cloud_rgb = np.ones_like(day_col) * cloud_shade
-    reflective = day_col * (1 - cloud_a[..., None] * 0.85) + cloud_rgb * (cloud_a[..., None] * 0.85)
-    reflective = reflective * shade
+    cloud_shadow = 1 - cloud_a[..., None] * 0.8
+    cloud_moonlit = cloud_a[..., None] * (0.012 + 0.03 * lit[..., None]) * moon_tint
 
-    night_visibility = np.clip(1.0 - lit * 7.0, 0, 1)[..., None] ** 1.5
-    night_glow = night_col * night_visibility * 1.4
-
-    glint = (geo["spec_geom"] * spec_mask * (1 - cloud_a) * 2.2)[..., None]
-    glint_color = np.array([0.85, 0.92, 1.0], dtype=np.float32)
-
-    out = np.clip(reflective + night_glow + glint * glint_color, 0, 1)
+    out = night_col * cloud_shadow + ambient_moon + cloud_moonlit
+    out = np.clip(out, 0, 1)
     out[~mask] = 0
 
     img = Image.fromarray((out * 255).astype(np.uint8), "RGB")
@@ -145,7 +167,7 @@ def render_sphere(geo, day, night, clouds_a, specular, rotation):
 
 
 def build_atmosphere_glow(radius, light_dir_2d, pad_ratio=0.22,
-                           day_color=(140, 195, 255), night_color=(40, 60, 110)):
+                           day_color=(90, 130, 200), night_color=(15, 20, 45)):
     """A soft bluish halo just outside the sphere's silhouette, brighter on
     the sunlit side -- static, since the view never changes."""
     pad = int(radius * pad_ratio)
@@ -207,8 +229,8 @@ def build_starfield(seed=7, n_stars=320):
 # Logo ring
 # --------------------------------------------------------------------------
 
-def make_logo_sprite(width, glow_color=(120, 200, 255)):
-    logo = render_janko_logo(fg=(255, 255, 255))
+def make_logo_sprite(width, glow_color=(255, 170, 40)):
+    logo = render_janko_tag()
     ratio = logo.height / logo.width
     h = max(1, int(width * ratio))
     logo = logo.resize((width, h), Image.LANCZOS)
@@ -217,9 +239,9 @@ def make_logo_sprite(width, glow_color=(120, 200, 255)):
     sprite = Image.new("RGBA", (width + 2 * pad, h + 2 * pad), (0, 0, 0, 0))
     glow_alpha = Image.new("L", sprite.size, 0)
     glow_alpha.paste(logo.split()[-1], (pad, pad))
-    glow_alpha = glow_alpha.filter(ImageFilter.GaussianBlur(4))
+    glow_alpha = glow_alpha.filter(ImageFilter.GaussianBlur(5))
     glow_layer = Image.new("RGBA", sprite.size, glow_color + (0,))
-    glow_layer.putalpha(glow_alpha.point(lambda a: int(a * 0.8)))
+    glow_layer.putalpha(glow_alpha.point(lambda a: int(a * 0.55)))
     sprite = Image.alpha_composite(sprite, glow_layer)
     sprite.alpha_composite(logo, (pad, pad))
     return sprite
@@ -278,7 +300,7 @@ def main():
     total_frames = int(round(args.seconds * args.fps))
 
     print(f"Preparing static layers (Earth geometry, atmosphere, starfield, ring sprite)...", flush=True)
-    day, night, clouds_a, specular = load_earth_textures()
+    night_lights, clouds_a = load_earth_textures()
     geo = precompute_sphere_geometry(EARTH_RADIUS, AXIAL_TILT_DEG, LIGHT_DIR_3D)
     glow, pad = build_atmosphere_glow(EARTH_RADIUS, LIGHT_DIR_2D)
     stars = build_starfield()
@@ -311,7 +333,7 @@ def main():
             frame = static_back.copy()
             draw_ring_pass(frame, sprite, positions, RING_RADIUS, only="back")
 
-            sphere_img, sphere_alpha = render_sphere(geo, day, night, clouds_a, specular, earth_rot)
+            sphere_img, sphere_alpha = render_sphere(geo, night_lights, clouds_a, earth_rot)
             frame.paste(sphere_img, (CX - EARTH_RADIUS, CY - EARTH_RADIUS), sphere_alpha)
 
             draw_ring_pass(frame, sprite, positions, RING_RADIUS, only="front")

@@ -12,7 +12,8 @@ renders crisply at any size and needs no external asset file.
 import math
 import random
 
-from PIL import Image, ImageDraw, ImageFont
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageChops, ImageFilter
 
 FONT_DIR = "/usr/share/fonts/truetype/dejavu"
 
@@ -79,6 +80,99 @@ def render_janko_logo(width=560, height=220, fg=(20, 20, 20), seed=3):
     draw.ellipse((ex_x - 9, dot_cy - 9, ex_x + 9, dot_cy + 9), fill=fg)
 
     return img.crop((max(0, x0 - 12), max(0, y0 - 40), min(width, ex_x + 26), min(height, y1 + 10)))
+
+
+def _bezier_points(p0, p1, p2, p3, n=48):
+    pts = []
+    for i in range(n + 1):
+        t = i / n
+        mt = 1 - t
+        x = mt ** 3 * p0[0] + 3 * mt * mt * t * p1[0] + 3 * mt * t * t * p2[0] + t ** 3 * p3[0]
+        y = mt ** 3 * p0[1] + 3 * mt * mt * t * p1[1] + 3 * mt * t * t * p2[1] + t ** 3 * p3[1]
+        pts.append((x, y))
+    return pts
+
+
+def _brush_stroke(draw, p0, p1, p2, p3, w0, w1, fill, n=48):
+    """A tapered brush stroke: samples a cubic bezier and stamps circles of
+    linearly interpolated radius along it, giving a hand-painted look."""
+    pts = _bezier_points(p0, p1, p2, p3, n)
+    for i, (x, y) in enumerate(pts):
+        t = i / (len(pts) - 1)
+        r = w0 + (w1 - w0) * t
+        draw.ellipse((x - r, y - r, x + r, y + r), fill=fill)
+
+
+def render_janko_tag(width=560, height=260, color=(255, 205, 20),
+                      rough=True, seed=5):
+    """An abstract, wild-style spray-paint tag mark: a handful of tapered
+    sweeping brush strokes plus a thin stem-and-flag accent, in the same
+    yellow spray-can palette as the artist's hand-drawn tag. Deliberately
+    NOT rendered as legible text -- just the loose, energetic silhouette of
+    a hand tag, with rough sprayed edges and a dark 3D drop-shadow offset
+    (the classic graffiti 'block' look)."""
+    rnd = random.Random(seed)
+    canvas_size = (width, height)
+
+    shape_mask = Image.new("L", canvas_size, 0)
+    d = ImageDraw.Draw(shape_mask)
+
+    strokes = [
+        ((30, 150), (95, 40), (120, 200), (185, 90), 10, 30),
+        ((150, 175), (205, 90), (215, 210), (300, 110), 12, 32),
+        ((250, 145), (300, 70), (330, 165), (395, 95), 10, 26),
+        ((330, 205), (365, 150), (400, 225), (470, 130), 8, 24),
+        ((80, 165), (140, 210), (190, 235), (245, 200), 6, 16),
+    ]
+    for p0, p1, p2, p3, w0, w1 in strokes:
+        _brush_stroke(d, p0, p1, p2, p3, w0, w1, fill=255)
+
+    if rough:
+        rough_mask = Image.new("L", canvas_size, 0)
+        for _ in range(7):
+            dx, dy = rnd.uniform(-2.5, 2.5), rnd.uniform(-2.5, 2.5)
+            shifted = Image.new("L", canvas_size, 0)
+            shifted.paste(shape_mask, (int(dx), int(dy)))
+            rough_mask = ImageChops.lighter(rough_mask, shifted)
+        shape_mask = rough_mask
+
+        # sprayed speckle texture around the edges
+        edge = shape_mask.filter(ImageFilter.FIND_EDGES)
+        speck = Image.new("L", canvas_size, 0)
+        sd = ImageDraw.Draw(speck)
+        ys, xs = np.nonzero(np.asarray(edge) > 40)
+        for _ in range(260):
+            if len(xs) == 0:
+                break
+            i = rnd.randrange(len(xs))
+            x = xs[i] + rnd.uniform(-14, 14)
+            y = ys[i] + rnd.uniform(-14, 14)
+            r = rnd.uniform(0.6, 2.2)
+            sd.ellipse((x - r, y - r, x + r, y + r), fill=rnd.randint(90, 255))
+        shape_mask = ImageChops.lighter(shape_mask, speck)
+
+    # dark, offset 3D "block shadow", classic graffiti depth cue
+    shadow_color = tuple(max(0, int(c * 0.35)) for c in color)
+    shadow_mask = Image.new("L", canvas_size, 0)
+    shadow_mask.paste(shape_mask, (5, 6))
+
+    # thin stem + small pointed "flag" accent, like a tag's flourish/cap
+    stem_mask = Image.new("L", canvas_size, 0)
+    sdraw = ImageDraw.Draw(stem_mask)
+    stem_x = width * 0.34
+    sdraw.line([(stem_x, height * 0.42), (stem_x + 6, 8)], fill=255, width=4)
+    sdraw.polygon([(stem_x + 6, 8), (stem_x + 34, 22), (stem_x + 4, 34)], fill=255)
+
+    img = Image.new("RGBA", canvas_size, (0, 0, 0, 0))
+    img.paste(Image.new("RGB", canvas_size, shadow_color), (0, 0), shadow_mask)
+    img.paste(Image.new("RGB", canvas_size, color), (0, 0), shape_mask)
+    stem_color = (120, 60, 30)
+    img.paste(Image.new("RGB", canvas_size, stem_color), (0, 0), stem_mask)
+
+    bbox = img.getbbox() or (0, 0, width, height)
+    x0, y0, x1, y1 = bbox
+    pad = 6
+    return img.crop((max(0, x0 - pad), max(0, y0 - pad), min(width, x1 + pad), min(height, y1 + pad)))
 
 
 def draw_desktop_icon(img, logo_rgba, x, y, label="JANKO!", font=None):
